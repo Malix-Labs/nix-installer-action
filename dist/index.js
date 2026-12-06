@@ -180474,6 +180474,66 @@ function annotateMismatches(output) {
   return count;
 }
 
+// src/daemonEnv.ts
+var VALID_ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function resolveDaemonEnv(lines, sourceEnv = process.env, onWarning) {
+  if (!lines) {
+    return {};
+  }
+  const resolved = {};
+  for (const raw of lines) {
+    const line = raw.replace(/\r$/, "");
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) {
+      continue;
+    }
+    const eqIndex = line.indexOf("=");
+    const name = eqIndex === -1 ? trimmed : line.slice(0, eqIndex).trim();
+    if (!VALID_ENV_VAR_NAME.test(name)) {
+      throw new Error(`Invalid environment variable name in daemon-env: "${name}"`);
+    }
+    const value = eqIndex === -1 ? sourceEnv[name] : line.slice(eqIndex + 1);
+    if (value === void 0) {
+      onWarning?.(`Skipping daemon-env variable "${name}": not set in the step environment.`);
+      continue;
+    }
+    assertValidEnvValue(name, value);
+    resolved[name] = value;
+  }
+  return resolved;
+}
+function assertValidEnvValue(name, value) {
+  if (value.includes("\0") || value.includes("\n") || value.includes("\r")) {
+    throw new Error(
+      `Invalid value for daemon-env variable "${name}": NUL and newline characters are not allowed`
+    );
+  }
+}
+function escapeSystemdValue(value) {
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
+}
+function formatSystemdDropIn(env) {
+  const lines = Object.entries(env).map(
+    ([key, value]) => `Environment="${key}=${escapeSystemdValue(value)}"`
+  );
+  return `[Service]
+${lines.join("\n")}
+`;
+}
+function getDarwinLaunchDaemonCandidates(determinate) {
+  const determinateDaemon = {
+    label: "systems.determinate.nix-daemon",
+    plistPath: "/Library/LaunchDaemons/systems.determinate.nix-daemon.plist",
+    sockets: ["/var/run/nix-daemon.socket", "/var/run/determinate-nixd.socket"]
+  };
+  const upstreamDaemon = {
+    label: "org.nixos.nix-daemon",
+    plistPath: "/Library/LaunchDaemons/org.nixos.nix-daemon.plist",
+    sockets: ["/var/run/nix-daemon.socket"]
+  };
+  return determinate ? [determinateDaemon, upstreamDaemon] : [upstreamDaemon, determinateDaemon];
+}
+
 // src/events.ts
 
 function parseEvents(data) {
@@ -180740,6 +180800,7 @@ var NixInstallerAction = class extends DetSysAction {
   platform;
   nixPackageUrl;
   backtrace;
+  daemonEnv;
   extraArgs;
   extraConf;
   kvm;
@@ -180800,6 +180861,7 @@ var NixInstallerAction = class extends DetSysAction {
     this.platform = platform_exports.getNixPlatform(platform_exports.getArchOs());
     this.nixPackageUrl = inputs_exports.getStringOrNull("nix-package-url");
     this.backtrace = inputs_exports.getStringOrNull("backtrace");
+    this.daemonEnv = inputs_exports.getMultilineStringOrNull("daemon-env");
     this.extraArgs = inputs_exports.getStringOrNull("extra-args");
     this.extraConf = inputs_exports.getMultilineStringOrNull("extra-conf");
     this.kvm = inputs_exports.getBool("kvm");
@@ -181078,6 +181140,15 @@ var NixInstallerAction = class extends DetSysAction {
           log_exports.info("Nix was already installed, `reinstall` is set, uninstalling for a reinstall");
           await this.executeUninstall();
         } else {
+          if (this.forceNoSystemd) {
+            if (Object.keys(this.resolveConfiguredDaemonEnv()).length > 0) {
+              log_exports.warning(
+                "Skipping daemon-env on existing install when running without systemd (use reinstall: true to apply)."
+              );
+            }
+          } else {
+            await this.configureDaemonEnvironment();
+          }
           await this.setGithubPath();
           if (this.determinate) {
             await this.flakehubLogin();
@@ -181103,6 +181174,8 @@ var NixInstallerAction = class extends DetSysAction {
       });
       if (this.forceNoSystemd) {
         await this.spawnDetached();
+      } else {
+        await this.configureDaemonEnvironment();
       }
       await this.setGithubPath();
       if (this.determinate) {
@@ -181120,25 +181193,38 @@ var NixInstallerAction = class extends DetSysAction {
         const output = (0,external_fs_.openSync)(outputPath, "a");
         const daemonBin = this.determinate ? "/usr/local/bin/determinate-nixd" : "/nix/var/nix/profiles/default/bin/nix-daemon";
         const daemonCliFlags = this.determinate ? ["daemon"] : [];
+        const resolvedDaemonEnv = this.resolveConfiguredDaemonEnv();
+        const daemonEnvEntries = Object.entries(resolvedDaemonEnv);
         let executable;
         let args;
+        let loggedCommand;
         if ((0,external_os_.userInfo)().uid === 0) {
           executable = daemonBin;
           args = daemonCliFlags;
+          loggedCommand = `${executable} ${args.join(" ")}`;
         } else {
           executable = "sudo";
-          args = [daemonBin].concat(daemonCliFlags);
+          if (daemonEnvEntries.length > 0) {
+            const envArgs = daemonEnvEntries.map(([key, value]) => `${key}=${value}`);
+            const redactedArgs = daemonEnvEntries.map(([key]) => `${key}=***`);
+            args = ["env", ...envArgs, daemonBin, ...daemonCliFlags];
+            loggedCommand = `sudo env ${redactedArgs.join(" ")} ${daemonBin} ${daemonCliFlags.join(" ")}`.trim();
+          } else {
+            args = [daemonBin].concat(daemonCliFlags);
+            loggedCommand = `${executable} ${args.join(" ")}`;
+          }
         }
         const opts = {
           stdio: ["ignore", output, output],
           detached: true,
           env: {
             ...process.env,
+            ...resolvedDaemonEnv,
             ...await this.getTelemetryEnvironment()
           }
         };
         log_exports.debug("Full daemon start command:");
-        log_exports.debug(`${executable} ${args.join(" ")}`);
+        log_exports.debug(loggedCommand);
         const daemon = (0,external_child_process_.spawn)(executable, args, opts);
         const pidFile = external_path_.join(this.daemonDir, "daemon.pid");
         if (daemon.pid) {
@@ -181180,6 +181266,107 @@ var NixInstallerAction = class extends DetSysAction {
       log_exports.warning(`Error waiting for the Nix Daemon socket: ${stringifyError(error)}`);
       throw error;
     }
+  }
+  resolveConfiguredDaemonEnv() {
+    return resolveDaemonEnv(this.daemonEnv, process.env, (message) => log_exports.warning(message));
+  }
+  async runPrivileged(command, args, options) {
+    const isRoot = (0,external_os_.userInfo)().uid === 0;
+    const executable = isRoot ? command : "sudo";
+    const executableArgs = isRoot ? args : [command, ...args];
+    return exec_exec(executable, executableArgs, options);
+  }
+  async configureDaemonEnvironment() {
+    const resolvedEnv = this.resolveConfiguredDaemonEnv();
+    const keys = Object.keys(resolvedEnv);
+    if (keys.length === 0) {
+      return;
+    }
+    return log_exports.group(
+      "configure_daemon_env",
+      `Configuring daemon environment variables (${keys.join(", ")})`,
+      async () => {
+        if (this.isLinux) {
+          await this.configureSystemdDaemonEnv(resolvedEnv);
+        } else if (this.isMacOS) {
+          await this.configureDarwinDaemonEnv(resolvedEnv);
+        }
+      }
+    );
+  }
+  async configureSystemdDaemonEnv(resolvedEnv) {
+    if (!external_fs_.existsSync("/run/systemd/system") || !external_fs_.existsSync("/etc/systemd/system/nix-daemon.service")) {
+      log_exports.warning(
+        "Skipping systemd daemon-env drop-in: systemd or /etc/systemd/system/nix-daemon.service is not present."
+      );
+      return;
+    }
+    const dropInDir = "/etc/systemd/system/nix-daemon.service.d";
+    const dropInPath = `${dropInDir}/action-env.conf`;
+    const dropInContent = formatSystemdDropIn(resolvedEnv);
+    await this.runPrivileged("install", ["-d", "-m", "0755", dropInDir]);
+    const writeCode = await this.runPrivileged(
+      "sh",
+      ["-c", 'umask 077 && cat > "$1"', "_", dropInPath],
+      {
+        input: Buffer.from(dropInContent, "utf8"),
+        silent: true,
+        ignoreReturnCode: true
+      }
+    );
+    if (writeCode !== 0) {
+      throw new Error(`Failed to write systemd daemon environment drop-in at ${dropInPath}`);
+    }
+    await this.runPrivileged("systemctl", ["daemon-reload"]);
+    await this.runPrivileged("systemctl", ["try-restart", "nix-daemon.service"]);
+  }
+  async configureDarwinDaemonEnv(resolvedEnv) {
+    const candidate = getDarwinLaunchDaemonCandidates(this.determinate).find(
+      (c) => external_fs_.existsSync(c.plistPath)
+    );
+    if (!candidate) {
+      log_exports.warning("Skipping launchd daemon-env configuration: nix-daemon plist not found.");
+      return;
+    }
+    const { label, plistPath, sockets } = candidate;
+    const plutil = async (args) => this.runPrivileged("/usr/bin/plutil", args, { silent: true, ignoreReturnCode: true });
+    if (await plutil(["-extract", "EnvironmentVariables", "raw", "-o", "/dev/null", plistPath]) !== 0) {
+      if (await plutil(["-insert", "EnvironmentVariables", "-xml", "<dict/>", plistPath]) !== 0) {
+        throw new Error(`Failed to initialize EnvironmentVariables in ${plistPath}`);
+      }
+    }
+    for (const [key, value] of Object.entries(resolvedEnv)) {
+      const keyPath = `EnvironmentVariables.${key}`;
+      await plutil(["-remove", keyPath, plistPath]);
+      if (await plutil(["-insert", keyPath, "-string", value, plistPath]) !== 0) {
+        throw new Error(`Failed to set daemon-env variable "${key}" in ${plistPath}`);
+      }
+    }
+    await this.runPrivileged("chmod", ["0600", plistPath], { silent: true });
+    const serviceTarget = `system/${label}`;
+    const printCode = await this.runPrivileged("launchctl", ["print", serviceTarget], {
+      silent: true,
+      ignoreReturnCode: true
+    });
+    if (printCode !== 0) {
+      return;
+    }
+    await this.runPrivileged("launchctl", ["bootout", serviceTarget], {
+      silent: true,
+      ignoreReturnCode: true
+    });
+    await this.runPrivileged("rm", ["-f", ...sockets], { silent: true, ignoreReturnCode: true });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = await this.runPrivileged("launchctl", ["bootstrap", "system", plistPath], {
+        silent: true,
+        ignoreReturnCode: attempt < 4
+      });
+      if (code === 0) {
+        break;
+      }
+      await (0,external_timers_promises_namespaceObject.setTimeout)(500);
+    }
+    await this.runPrivileged("launchctl", ["kickstart", "-k", serviceTarget], { silent: true });
   }
   async summarizeExecution() {
     return withSpan("summarize_execution", async (span) => {
